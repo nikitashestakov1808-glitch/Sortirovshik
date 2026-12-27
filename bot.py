@@ -701,18 +701,39 @@ def process_checknumber_df(
 
 # --- Клавиатуры и хендлеры Telegram ---
 
+def render_start_text(cfg: dict[str, Any]) -> str:
+    mem_count = len(cfg.get("saved_drop_names", []))
+    ai_status = "подключён" if gemini_client else "не задан GEMINI_API_KEY"
+    return (
+        f"Направление: {MODE_TITLES[cfg['mode']]} | Gemini: {ai_status}\n"
+        f"В памяти исключённых сетей: {mem_count} (очистить: /clear_memory).\n\n"
+        f"Выбери направление и загрузи выгрузку из парсера (или просто кинь файл в чат)."
+    )
+
+
 def main_keyboard(cfg: dict[str, Any]) -> InlineKeyboardMarkup:
-    m_label = {"reviews": "Отзывы", "sites": "Сайты", "bots": "Боты"}[cfg["mode"]]
+    mode = cfg["mode"]
+    mode_buttons = {
+        "reviews": "⭐ Отзывы",
+        "sites": "🌐 Сайты",
+        "bots": "🤖 Боты",
+    }
+
+    if mode == "reviews":
+        top_row = [
+            InlineKeyboardButton(text=f"Режим: {mode_buttons[mode]}", callback_data="cycle_mode"),
+            InlineKeyboardButton(text=f"📊 Рейтинг ≤ {cfg['rating_max']}", callback_data="cycle_rating"),
+        ]
+    else:
+        top_row = [
+            InlineKeyboardButton(text=f"Направление: {mode_buttons[mode]}", callback_data="cycle_mode"),
+        ]
+
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [
-                InlineKeyboardButton(text=f"Направление: {m_label}", callback_data="cycle_mode"),
-                InlineKeyboardButton(text=f"Рейтинг ≤ {cfg['rating_max']}", callback_data="cycle_rating"),
-            ],
-            [
-                InlineKeyboardButton(text="1. Загрузить файл парсера", callback_data="upload_parser"),
-                InlineKeyboardButton(text="2. Загрузить отчёт CheckNumber", callback_data="upload_check"),
-            ],
+            top_row,
+            [InlineKeyboardButton(text="📥 1. Загрузить файл парсера", callback_data="upload_parser")],
+            [InlineKeyboardButton(text="🔍 2. Загрузить отчёт CheckNumber", callback_data="upload_check")],
         ]
     )
 
@@ -720,9 +741,9 @@ def main_keyboard(cfg: dict[str, Any]) -> InlineKeyboardMarkup:
 def clarification_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="Убрать всё найденное и дубли номеров", callback_data="act:drop_all")],
-            [InlineKeyboardButton(text="Убрать только нецелевые сети, спорное оставить", callback_data="act:drop_obvious")],
-            [InlineKeyboardButton(text="Ничего не удалять, только схлопнуть филиалы", callback_data="act:keep_all")],
+            [InlineKeyboardButton(text="🗑 Убрать всё найденное и дубли", callback_data="act:drop_all")],
+            [InlineKeyboardButton(text="✂️ Убрать сети, спорное оставить", callback_data="act:drop_obvious")],
+            [InlineKeyboardButton(text="✅ Не удалять, схлопнуть филиалы", callback_data="act:keep_all")],
         ]
     )
 
@@ -903,14 +924,7 @@ async def run_checknumber_pipeline(message: Message, state: FSMContext, df_check
 async def cmd_start(message: Message, state: FSMContext) -> None:
     await state.clear()
     cfg = get_user_session(message.from_user.id)
-    mem_count = len(cfg.get("saved_drop_names", []))
-    ai_status = "подключён" if gemini_client else "не задан GEMINI_API_KEY"
-    await message.answer(
-        f"Направление: {MODE_TITLES[cfg['mode']]} | Gemini: {ai_status}\n"
-        f"В памяти исключённых сетей: {mem_count} (очистить: /clear_memory).\n\n"
-        f"Выбери направление и загрузи выгрузку из парсера (или просто кинь файл в чат).",
-        reply_markup=main_keyboard(cfg),
-    )
+    await message.answer(render_start_text(cfg), reply_markup=main_keyboard(cfg))
 
 
 @router.message(Command("clear_memory"))
@@ -926,7 +940,10 @@ async def on_cycle_mode(call: CallbackQuery) -> None:
     nxt = order[(order.index(cfg["mode"]) + 1) % len(order)]
     cfg = update_user_session(call.from_user.id, {"mode": nxt})
     try:
-        await call.message.edit_reply_markup(reply_markup=main_keyboard(cfg))
+        if call.message and call.message.text and call.message.text.startswith("Направление:"):
+            await call.message.edit_text(render_start_text(cfg), reply_markup=main_keyboard(cfg))
+        elif call.message:
+            await call.message.edit_reply_markup(reply_markup=main_keyboard(cfg))
     except TelegramBadRequest:
         pass
     await call.answer(f"Направление: {MODE_TITLES[nxt]}")
