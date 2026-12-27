@@ -1,0 +1,16 @@
+# Секреты и окружение
+.env
+*.env
+
+# Локальное состояние бота и рабочие выгрузки
+sessions_state.json
+sessions_state.json.tmp
+*.csv
+*.xlsx
+*.xls
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
