@@ -19,6 +19,7 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    LinkPreviewOptions,
     Message,
     TelegramObject,
 )
@@ -34,7 +35,7 @@ logger = logging.getLogger(__name__)
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_ID_RAW = os.getenv("ADMIN_ID", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 STATE_FILE = "sessions_state.json"
 
 gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
@@ -46,26 +47,29 @@ MODE_TITLES = {
     "both": "Сайты + Отзывы",
 }
 
+PHONE_COLS = ("Телефон 1", "Телефон 2", "Телефон 3")
+SITE_COLS = ("Веб-сайт 1", "Веб-сайт 2", "Веб-сайт 3")
+TG_COLS = ("Telegram 1", "Telegram 2", "Telegram 3")
+
+CONTACT_COLS = (
+    "Телефон 1", "Телефон 2", "Телефон 3",
+    "E-mail", "E-mail 1", "E-mail 2", "E-mail 3",
+    "ВКонтакте", "ВКонтакте 1", "ВКонтакте 2", "ВКонтакте 3",
+    "WhatsApp 1", "WhatsApp 2", "WhatsApp 3",
+    "Viber 1", "Viber 2", "Viber 3",
+    "Telegram 1", "Telegram 2", "Telegram 3",
+    "Instagram 1", "Instagram 2", "Instagram 3",
+    "Facebook 1", "Facebook 2", "Facebook 3",
+    "YouTube", "YouTube 1", "YouTube 2", "YouTube 3",
+    "Twitter", "Twitter 1", "Twitter 2", "Twitter 3",
+    "Skype 1", "Skype 2", "Skype 3",
+)
+
 KEEP_COLS = (
     "Наименование",
     "Рейтинг",
     "Количество отзывов",
-    "Телефон 1",
-    "Телефон 2",
-    "Телефон 3",
-    "Веб-сайт 1",
-    "Веб-сайт 2",
-    "Веб-сайт 3",
-    "ВКонтакте",
-    "WhatsApp 1",
-    "WhatsApp 2",
-    "Viber 1",
-    "Viber 2",
-    "Telegram 1",
-    "Telegram 2",
-    "YouTube",
-    "Twitter",
-)
+) + SITE_COLS + CONTACT_COLS
 
 
 class FlowState(StatesGroup):
@@ -114,7 +118,7 @@ def load_all_sessions() -> dict[str, Any]:
 def save_all_sessions(data: dict[str, Any]) -> None:
     tmp_file = f"{STATE_FILE}.tmp"
     with open(tmp_file, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+        json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
     os.replace(tmp_file, STATE_FILE)
 
 
@@ -211,11 +215,11 @@ def extract_username(raw: Any) -> str | None:
 
 
 def extract_row_phone(row: dict[str, Any]) -> str | None:
-    for pc in ("Телефон 1", "Телефон 2", "Телефон 3"):
+    for pc in PHONE_COLS:
         p = clean_phone_plus7(row.get(pc))
         if p:
             return p
-    for tc in ("Telegram 1", "Telegram 2"):
+    for tc in TG_COLS:
         p = clean_phone_plus7(row.get(tc))
         if p:
             return p
@@ -223,7 +227,7 @@ def extract_row_phone(row: dict[str, Any]) -> str | None:
 
 
 def extract_row_username(row: dict[str, Any]) -> str | None:
-    for tc in ("Telegram 1", "Telegram 2"):
+    for tc in TG_COLS:
         u = extract_username(row.get(tc))
         if u:
             return u
@@ -231,7 +235,7 @@ def extract_row_username(row: dict[str, Any]) -> str | None:
 
 
 def is_bot_telegram(row: dict[str, Any]) -> bool:
-    for col in ("Telegram 1", "Telegram 2"):
+    for col in TG_COLS:
         raw = row.get(col)
         if raw is None or (isinstance(raw, float) and pd.isna(raw)):
             continue
@@ -248,31 +252,58 @@ def is_bot_telegram(row: dict[str, Any]) -> bool:
 
 
 def has_any_contact(row: dict[str, Any]) -> bool:
-    cols = [
-        "Телефон 1", "Телефон 2", "Телефон 3",
-        "ВКонтакте", "WhatsApp 1", "WhatsApp 2",
-        "Viber 1", "Viber 2", "Telegram 1", "Telegram 2",
-        "YouTube", "Twitter",
-    ]
-    return any(str(row.get(c) or "").strip() for c in cols)
+    return any(str(row.get(c) or "").strip() for c in CONTACT_COLS)
+
+
+def is_yandex_business_url(url: str) -> bool:
+    """True только для страничек Яндекс.Бизнеса/Карт/Турбо, но не для UTM-меток, Дзена или yandexcloud."""
+    u = url.strip().lower()
+    if not u:
+        return False
+    base = u.split("?", 1)[0].split("#", 1)[0]
+    no_scheme = re.sub(r"^https?://", "", base)
+    host = no_scheme.split("/", 1)[0]
+    path = "/" + no_scheme.split("/", 1)[1] if "/" in no_scheme else ""
+
+    if host == "clients.site" or host.endswith(".clients.site"):
+        return True
+    if host == "turbo.site" or host.endswith(".turbo.site"):
+        return True
+    if host == "ya.cc" or host.endswith(".ya.cc"):
+        return True
+    if "business.yandex." in host or "sprav.yandex." in host:
+        return True
+    if re.search(r"(^|\.)yandex\.(ru|com|by|kz)$", host):
+        if any(path.startswith(p) for p in ("/maps", "/sprav", "/profile", "/business")):
+            return True
+    return False
 
 
 def matches_sites_rule(row: dict[str, Any]) -> bool:
-    """True — если сайта нет вообще либо указана только ссылка/страничка Яндекса."""
-    sites = [str(row.get(c) or "").strip() for c in ("Веб-сайт 1", "Веб-сайт 2", "Веб-сайт 3")]
+    """True — если сайта нет вообще либо все ссылки ведут только на странички Яндекс.Бизнеса/Турбо."""
+    sites = [str(row.get(c) or "").strip() for c in SITE_COLS]
     sites = [s for s in sites if s]
     if not sites:
         return True
-    return any("yandex" in s.lower() or "ya.cc" in s.lower() for s in sites)
+    return all(is_yandex_business_url(s) for s in sites)
 
 
 def has_real_site(row: dict[str, Any]) -> bool:
-    """True — если у организации есть полноценный сайт (не пустой и не Яндекс)."""
+    """True — если есть хотя бы один полноценный сайт (не Яндекс.Бизнес/Турбо)."""
     return not matches_sites_rule(row)
 
 
 def trim_rows_for_storage(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [{k: r.get(k) for k in KEEP_COLS if k in r} for r in rows]
+    trimmed: list[dict[str, Any]] = []
+    for r in rows:
+        item = {
+            k: r[k]
+            for k in KEEP_COLS
+            if k in r and r[k] is not None and str(r[k]).strip() != ""
+        }
+        if item:
+            trimmed.append(item)
+    return trimmed
 
 
 def read_uploaded_table(file_bytes: bytes, filename: str) -> pd.DataFrame:
@@ -385,7 +416,7 @@ MODE_INSTRUCTIONS = {
 """,
     "both": """
 УСЛУГА: Комбинированный отбор сразу под два направления:
-1) Создание сайтов — для организаций без сайта или только со ссылкой Яндекс.Бизнеса.
+1) Создание сайтов — для организаций без сайта или только со ссылкой Яндекс.Бизнеса/Турбо.
 2) Отзывы и поднятие рейтинга — для организаций, у которых уже есть полноценный сайт, но рейтинг ниже порога.
 КТО НЕ ПОДХОДИТ (obvious_drop):
 - Федеральные и крупные региональные сети в любой нише (в том числе крупные федеральные авто-/детейлинг-франшизы, автодилеры с десятками центров и т.п.): у них свой корпоративный сайт и централизованный маркетинг.
@@ -446,7 +477,7 @@ async def analyze_with_gemini(
         if rev_val is not None and (g["max_reviews"] is None or rev_val > g["max_reviews"]):
             g["max_reviews"] = rev_val
 
-        for pc in ("Телефон 1", "Телефон 2", "Телефон 3"):
+        for pc in PHONE_COLS:
             p = clean_phone_plus7(r.get(pc))
             if p:
                 phone_to_names[p].add(raw_name)
@@ -521,8 +552,9 @@ async def analyze_with_gemini(
         }
     except Exception as e:
         logger.exception("Ошибка запроса к Gemini")
+        err_short = str(e)[:400]
         return {
-            "analyst_comment": f"Не удалось связаться с Gemini ({e}), продолжаем по базовым правилам.",
+            "analyst_comment": f"Не удалось связаться с Gemini ({err_short}), продолжаем по базовым правилам.",
             "obvious_drop": [],
             "questionable": [],
             "duplicate_phones": duplicate_phones,
@@ -642,9 +674,7 @@ def finalize_parser_rows(
     ]
     stats["after_chains"] = len(filtered)
 
-    # --- Комбинированный режим: Сайты (без сайта / Яндекс) + Отзывы (с сайтом и низким рейтингом) ---
     if mode == "both":
-        # Если у связки (название + телефон) хотя бы в одном филиале есть полноценный сайт — считаем, что сайт есть
         real_site_keys: set[tuple[str, str]] = set()
         for r in filtered:
             if has_real_site(r):
@@ -653,7 +683,6 @@ def finalize_parser_rows(
                 if n_name and p1:
                     real_site_keys.add((n_name, p1))
 
-        # Приоритет у карточек с реальным сайтом
         ordered = sorted(filtered, key=lambda r: (0 if has_real_site(r) else 1))
 
         reviews_candidates: list[dict[str, Any]] = []
@@ -743,7 +772,6 @@ def finalize_parser_rows(
         })
         return usernames, phones, phone_direction_map, stats
 
-    # --- Обычные одиночные режимы (reviews / sites / bots) ---
     mode_rows = []
     for r in filtered:
         if mode == "reviews":
@@ -956,10 +984,10 @@ def process_checknumber_both_df(
 
 def render_start_text(cfg: dict[str, Any]) -> str:
     mem_count = len(cfg.get("saved_drop_names", []))
-    ai_status = "подключён" if gemini_client else "не задан GEMINI_API_KEY"
+    ai_status = f"подключён ({GEMINI_MODEL})" if gemini_client else "не задан GEMINI_API_KEY"
     extra = ""
     if cfg["mode"] == "both":
-        extra = "\nБез сайта / Яндекс → 🌐 Сайты; с сайтом (и низким рейтингом) → ⭐ Отзывы."
+        extra = "\nБез сайта / Яндекс.Бизнес → 🌐 Сайты; с сайтом (и низким рейтингом) → ⭐ Отзывы."
     return (
         f"Направление: {MODE_TITLES[cfg['mode']]} | Gemini: {ai_status}\n"
         f"В памяти исключённых сетей: {mem_count} (очистить: /clear_memory).{extra}\n\n"
@@ -1056,7 +1084,7 @@ async def send_stage1_result(
         caption = (
             f"Этап 1 готов ({MODE_TITLES[mode]}).\n"
             f"Строк: {stats['total']} → после сетей/памяти: {stats['after_chains']} → итого точек: {stats['after_dedup']}\n\n"
-            f"🌐 Ветка «Сайты» (без сайта / Яндекс):\n"
+            f"🌐 Ветка «Сайты» (без сайта / Яндекс.Бизнес):\n"
             f"   отложено @username: {stats['sites_usernames']} | номеров +7: {stats['sites_phones']}\n"
             f"⭐ Ветка «Отзывы» (с сайтом, рейтинг ≤ {cfg['rating_max']}):\n"
             f"   отложено @username: {stats['reviews_usernames']} | номеров +7: {stats['reviews_phones']}\n\n"
@@ -1091,7 +1119,7 @@ async def run_parser_pipeline(message: Message, state: FSMContext, df: pd.DataFr
     cfg = get_user_session(message.from_user.id)
     mode = cfg["mode"]
     wait_msg = await message.answer(
-        f"Анализирую компании через Gemini под направление «{MODE_TITLES[mode]}»..."
+        f"Анализирую компании через Gemini ({GEMINI_MODEL}) под направление «{MODE_TITLES[mode]}»..."
     )
 
     rows = df.to_dict(orient="records")
@@ -1148,7 +1176,12 @@ async def run_parser_pipeline(message: Message, state: FSMContext, df: pd.DataFr
         footer="Нажми кнопку ниже или напиши текстом, что убрать, а что оставить:",
     )
 
-    await wait_msg.edit_text(text_out, reply_markup=clarification_keyboard(), parse_mode="HTML")
+    await wait_msg.edit_text(
+        text_out,
+        reply_markup=clarification_keyboard(),
+        parse_mode="HTML",
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
     await state.set_state(FlowState.waiting_clarification)
 
 
