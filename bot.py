@@ -377,6 +377,16 @@ def df_to_xlsx_bytes(
     return out.getvalue()
 
 
+def phones_to_txt_bytes(phones: list[str]) -> bytes:
+    """Один номер на строку (UTF-8, без заголовка) для загрузки на checknumber.ai."""
+    return ("\n".join(phones) + ("\n" if phones else "")).encode("utf-8")
+
+
+def phones_to_csv_bytes(phones: list[str]) -> bytes:
+    """CSV с одним столбцом phone (UTF-8, без BOM) для загрузки на checknumber.ai."""
+    return ("\n".join(["phone"] + phones) + "\n").encode("utf-8")
+
+
 def parse_json_safe(raw_text: str) -> dict[str, Any]:
     cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text.strip(), flags=re.IGNORECASE)
     return json.loads(cleaned)
@@ -1166,12 +1176,8 @@ async def send_stage1_result(
         },
     )
 
-    phones_xlsx = await asyncio.to_thread(
-        df_to_xlsx_bytes,
-        [{"phone": p} for p in phones],
-        ["phone"],
-        "phones_plus7",
-    )
+    phones_txt = await asyncio.to_thread(phones_to_txt_bytes, phones)
+    phones_csv = await asyncio.to_thread(phones_to_csv_bytes, phones)
 
     if mode == "both":
         caption = (
@@ -1181,8 +1187,8 @@ async def send_stage1_result(
             f"   отложено @username: {stats['sites_usernames']} | номеров +7: {stats['sites_phones']}\n"
             f"⭐ Ветка «Отзывы» (с сайтом, рейтинг ≤ {cfg['rating_max']}):\n"
             f"   отложено @username: {stats['reviews_usernames']} | номеров +7: {stats['reviews_phones']}\n\n"
-            f"Всего номеров +7 в одном файле: {stats['phones']}.\n"
-            f"Прогони его на checknumber.ai и скинь отчёт — я сам разложу всё на 4 готовых файла (по 2 на каждое направление)."
+            f"Всего номеров +7: {stats['phones']}.\n"
+            f"Закинь .txt или .csv на checknumber.ai и скинь отчёт — я сам разложу всё на 4 готовых .xlsx файла."
         )
     else:
         caption = (
@@ -1191,11 +1197,15 @@ async def send_stage1_result(
             f"после фильтра ветки и дублей: {stats['after_dedup']}\n"
             f"Отложено @username: {stats['usernames']}\n"
             f"Номеров +7 для CheckNumber: {stats['phones']}\n\n"
-            f"Закинь этот файл на checknumber.ai и пришли результат (Этап 2)."
+            f"Закинь .txt или .csv на checknumber.ai и пришли результат (Этап 2)."
         )
 
     await target_message.answer_document(
-        BufferedInputFile(phones_xlsx, filename="phones_for_checknumber.xlsx"),
+        BufferedInputFile(phones_txt, filename="phones_for_checknumber.txt"),
+        caption=f"TXT для checknumber.ai (по одному номеру на строку): {stats['phones']}",
+    )
+    await target_message.answer_document(
+        BufferedInputFile(phones_csv, filename="phones_for_checknumber.csv"),
         caption=caption,
         reply_markup=main_keyboard(cfg),
     )
