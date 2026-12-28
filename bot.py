@@ -43,7 +43,29 @@ MODE_TITLES = {
     "reviews": "Отзывы и рейтинг",
     "sites": "Создание сайтов",
     "bots": "Разработка ботов",
+    "both": "Сайты + Отзывы",
 }
+
+KEEP_COLS = (
+    "Наименование",
+    "Рейтинг",
+    "Количество отзывов",
+    "Телефон 1",
+    "Телефон 2",
+    "Телефон 3",
+    "Веб-сайт 1",
+    "Веб-сайт 2",
+    "Веб-сайт 3",
+    "ВКонтакте",
+    "WhatsApp 1",
+    "WhatsApp 2",
+    "Viber 1",
+    "Viber 2",
+    "Telegram 1",
+    "Telegram 2",
+    "YouTube",
+    "Twitter",
+)
 
 
 class FlowState(StatesGroup):
@@ -102,9 +124,11 @@ def get_user_session(user_id: int) -> dict[str, Any]:
     if uid not in data:
         data[uid] = {
             "mode": "reviews",
+            "pending_mode": "reviews",
             "rating_max": 4.6,
             "max_days": 7.0,
             "pending_usernames": [],
+            "phone_direction_map": {},
             "draft_rows": [],
             "ai_findings": {},
             "saved_drop_names": [],
@@ -133,6 +157,18 @@ def normalize_name(name: Any) -> str:
     return re.sub(r"\s+", " ", s)
 
 
+def parse_float_safe(raw: Any) -> float | None:
+    if raw is None or (isinstance(raw, float) and pd.isna(raw)):
+        return None
+    s = str(raw).strip().replace(",", ".")
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
 def clean_phone_plus7(raw: Any) -> str | None:
     if raw is None or (isinstance(raw, float) and pd.isna(raw)):
         return None
@@ -150,6 +186,16 @@ def clean_phone_plus7(raw: Any) -> str | None:
     return None
 
 
+def normalize_checknumber_phone(raw: Any) -> str:
+    p = clean_phone_plus7(raw)
+    if p:
+        return p
+    if isinstance(raw, float) and raw.is_integer():
+        raw = int(raw)
+    digits = re.sub(r"\D", "", "" if (raw is None or pd.isna(raw)) else str(raw))
+    return f"+{digits}" if digits else ""
+
+
 def extract_username(raw: Any) -> str | None:
     if raw is None or (isinstance(raw, float) and pd.isna(raw)):
         return None
@@ -161,6 +207,26 @@ def extract_username(raw: Any) -> str | None:
         return m.group(1).lstrip("@")
     if s.startswith("@") and re.fullmatch(r"@[A-Za-z0-9_]{3,}", s):
         return s[1:]
+    return None
+
+
+def extract_row_phone(row: dict[str, Any]) -> str | None:
+    for pc in ("Телефон 1", "Телефон 2", "Телефон 3"):
+        p = clean_phone_plus7(row.get(pc))
+        if p:
+            return p
+    for tc in ("Telegram 1", "Telegram 2"):
+        p = clean_phone_plus7(row.get(tc))
+        if p:
+            return p
+    return None
+
+
+def extract_row_username(row: dict[str, Any]) -> str | None:
+    for tc in ("Telegram 1", "Telegram 2"):
+        u = extract_username(row.get(tc))
+        if u:
+            return u
     return None
 
 
@@ -192,11 +258,21 @@ def has_any_contact(row: dict[str, Any]) -> bool:
 
 
 def matches_sites_rule(row: dict[str, Any]) -> bool:
+    """True — если сайта нет вообще либо указана только ссылка/страничка Яндекса."""
     sites = [str(row.get(c) or "").strip() for c in ("Веб-сайт 1", "Веб-сайт 2", "Веб-сайт 3")]
     sites = [s for s in sites if s]
     if not sites:
         return True
     return any("yandex" in s.lower() or "ya.cc" in s.lower() for s in sites)
+
+
+def has_real_site(row: dict[str, Any]) -> bool:
+    """True — если у организации есть полноценный сайт (не пустой и не Яндекс)."""
+    return not matches_sites_rule(row)
+
+
+def trim_rows_for_storage(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{k: r.get(k) for k in KEEP_COLS if k in r} for r in rows]
 
 
 def read_uploaded_table(file_bytes: bytes, filename: str) -> pd.DataFrame:
@@ -277,7 +353,7 @@ MODE_INSTRUCTIONS = {
     "reviews": """
 УСЛУГА: Управление репутацией, написание положительных отзывов и поднятие рейтинга на картах (2ГИС, Яндекс.Карты и др.).
 КТО НЕ ПОДХОДИТ (obvious_drop):
-- Федеральные и крупные региональные сети (Бургер Кинг, Додо Пицца, Rostic's, Пятёрочка, Магнит, Суши-Маркет, Жизньмарт и аналогичные крупные сети в любой нише — автосервисы, цветы, клиники, салоны): маркетинг централизован, ЛПР на местах отзывы не покупают.
+- Федеральные и крупные региональные сети (Бургер Кинг, Додо Пицца, Rostic's, Пятёрочка, Магнит, Суши-Маркет, Жизньмарт и аналогичные крупные сети в любой нише — автосервисы, детейлинги, цветы, клиники, салоны): маркетинг централизован, ЛПР на местах отзывы не покупают.
 - Государственные и муниципальные учреждения (школы, поликлиники, администрации, МФЦ).
 - Маркетплейсы, агрегаторы, банки, федеральные службы доставки.
 ЧТО ВЫНЕСТИ В СПОРНЫЕ (questionable):
@@ -303,9 +379,22 @@ MODE_INSTRUCTIONS = {
 - Компании, у которых по описанию или ссылкам уже виден собственный бот/приложение.
 - Государственные учреждения.
 ЧТО ВЫНЕСТИ В СПОРНЫЕ (questionable):
-- Локальные сети на 2–5 точек (кафе, доставки, цветочные, автосервисы, салоны) — им чат-бот отлично подходит, но стоит уточнить у пользователя.
+- Локальные сети на 2–5 точек (кафе, доставки, цветочные, автосервисы, детейлинги, салоны) — им чат-бот отлично подходит, но стоит уточнить у пользователя.
 - Компании, у которых в поле Telegram указан канал или группа (не бот).
 - Нецелевые рубрики, случайно попавшие в парсинг (продуктовые ларьки без доставки, оптовики).
+""",
+    "both": """
+УСЛУГА: Комбинированный отбор сразу под два направления:
+1) Создание сайтов — для организаций без сайта или только со ссылкой Яндекс.Бизнеса.
+2) Отзывы и поднятие рейтинга — для организаций, у которых уже есть полноценный сайт, но рейтинг ниже порога.
+КТО НЕ ПОДХОДИТ (obvious_drop):
+- Федеральные и крупные региональные сети в любой нише (в том числе крупные федеральные авто-/детейлинг-франшизы, автодилеры с десятками центров и т.п.): у них свой корпоративный сайт и централизованный маркетинг.
+- Государственные и муниципальные учреждения.
+- Крупные агрегаторы и маркетплейсы.
+ЧТО ВЫНЕСТИ В СПОРНЫЕ (questionable):
+- Локальные мини-сети и франшизные студии на 2–5 точек (стоит уточнить у пользователя).
+- Нецелевые рубрики, случайно попавшие в парсинг (например, продажа автохимии/запчастей, мойки самообслуживания, склады).
+- Компании с экстремально большим числом отзывов (> 800–1000) в ветке отзывов.
 """,
 }
 
@@ -329,19 +418,10 @@ async def analyze_with_gemini(
         if not n_name or n_name in drop_set:
             continue
 
-        rating_val = None
-        try:
-            if r.get("Рейтинг") is not None:
-                rating_val = float(r.get("Рейтинг"))
-        except (TypeError, ValueError):
-            pass
-
-        rev_val = None
-        try:
-            if r.get("Количество отзывов") is not None:
-                rev_val = int(float(r.get("Количество отзывов")))
-        except (TypeError, ValueError):
-            pass
+        rating_val = parse_float_safe(r.get("Рейтинг"))
+        rev_f = parse_float_safe(r.get("Количество отзывов"))
+        rev_val = int(rev_f) if rev_f is not None else None
+        site_present = has_real_site(r)
 
         if n_name not in grouped:
             grouped[n_name] = {
@@ -351,6 +431,7 @@ async def analyze_with_gemini(
                 "desc": str(r.get("Описание") or "")[:90],
                 "rubric": str(r.get("Рубрики") or "")[:90],
                 "site": str(r.get("Веб-сайт 1") or "")[:80],
+                "has_site": site_present,
                 "tg": str(r.get("Telegram 1") or "")[:60],
                 "min_rating": rating_val,
                 "max_reviews": rev_val,
@@ -358,6 +439,8 @@ async def analyze_with_gemini(
             }
         g = grouped[n_name]
         g["branches"] += 1
+        if site_present:
+            g["has_site"] = True
         if rating_val is not None and (g["min_rating"] is None or rating_val < g["min_rating"]):
             g["min_rating"] = rating_val
         if rev_val is not None and (g["max_reviews"] is None or rev_val > g["max_reviews"]):
@@ -382,7 +465,6 @@ async def analyze_with_gemini(
             "analyst_comment": "GEMINI_API_KEY не задан — сработал только поиск дублей номеров.",
         }
 
-    # В приоритет отправляем компании с большим числом филиалов и отзывов
     items_for_ai = sorted(
         grouped.values(),
         key=lambda x: (x["branches"], x["max_reviews"] or 0),
@@ -505,43 +587,13 @@ async def interpret_user_reply_with_gemini(
 
 # --- Финальная обработка Этапа 1 и Этапа 2 ---
 
-def finalize_parser_rows(
+def _dedupe_branches_and_phones(
     rows: list[dict[str, Any]],
-    mode: str,
-    rating_max: float,
-    remove_norm_names: set[str],
     duplicate_phone_action: str,
-) -> tuple[list[dict[str, str]], list[str], dict[str, int]]:
-    stats = {"total": len(rows)}
-
-    filtered = [
-        r for r in rows
-        if normalize_name(r.get("Наименование")) not in remove_norm_names
-    ]
-    stats["after_chains"] = len(filtered)
-
-    mode_rows = []
-    for r in filtered:
-        if mode == "reviews":
-            try:
-                rating = float(r.get("Рейтинг"))
-            except (TypeError, ValueError):
-                continue
-            if rating > rating_max or not has_any_contact(r):
-                continue
-        elif mode == "sites":
-            if not matches_sites_rule(r):
-                continue
-        elif mode == "bots":
-            if is_bot_telegram(r):
-                continue
-        mode_rows.append(r)
-
-    stats["after_mode"] = len(mode_rows)
-
+) -> list[dict[str, Any]]:
     seen_branches: set[str] = set()
     deduped_branches: list[dict[str, Any]] = []
-    for r in mode_rows:
+    for r in rows:
         n_name = normalize_name(r.get("Наименование"))
         p1 = clean_phone_plus7(r.get("Телефон 1")) or ""
         s1 = str(r.get("Веб-сайт 1") or "").strip().lower()
@@ -572,20 +624,153 @@ def finalize_parser_rows(
             clean_rows.append(r)
         deduped_branches = clean_rows
 
+    return deduped_branches
+
+
+def finalize_parser_rows(
+    rows: list[dict[str, Any]],
+    mode: str,
+    rating_max: float,
+    remove_norm_names: set[str],
+    duplicate_phone_action: str,
+) -> tuple[list[dict[str, str]], list[str], dict[str, str], dict[str, int]]:
+    stats = {"total": len(rows)}
+
+    filtered = [
+        r for r in rows
+        if normalize_name(r.get("Наименование")) not in remove_norm_names
+    ]
+    stats["after_chains"] = len(filtered)
+
+    # --- Комбинированный режим: Сайты (без сайта / Яндекс) + Отзывы (с сайтом и низким рейтингом) ---
+    if mode == "both":
+        # Если у связки (название + телефон) хотя бы в одном филиале есть полноценный сайт — считаем, что сайт есть
+        real_site_keys: set[tuple[str, str]] = set()
+        for r in filtered:
+            if has_real_site(r):
+                n_name = normalize_name(r.get("Наименование"))
+                p1 = clean_phone_plus7(r.get("Телефон 1")) or ""
+                if n_name and p1:
+                    real_site_keys.add((n_name, p1))
+
+        # Приоритет у карточек с реальным сайтом
+        ordered = sorted(filtered, key=lambda r: (0 if has_real_site(r) else 1))
+
+        reviews_candidates: list[dict[str, Any]] = []
+        sites_candidates: list[dict[str, Any]] = []
+        site_owner_phones: set[str] = set()
+        site_owner_users: set[str] = set()
+
+        for r in ordered:
+            n_name = normalize_name(r.get("Наименование"))
+            p1 = clean_phone_plus7(r.get("Телефон 1")) or ""
+            belongs_to_with_site = has_real_site(r) or ((n_name, p1) in real_site_keys)
+
+            if belongs_to_with_site:
+                p_any = extract_row_phone(r)
+                u_any = extract_row_username(r)
+                if p_any:
+                    site_owner_phones.add(p_any)
+                if u_any:
+                    site_owner_users.add(u_any.lower())
+
+                rating = parse_float_safe(r.get("Рейтинг"))
+                if rating is not None and rating <= rating_max and has_any_contact(r):
+                    reviews_candidates.append(r)
+            else:
+                sites_candidates.append(r)
+
+        combined_rows = _dedupe_branches_and_phones(
+            reviews_candidates + sites_candidates,
+            duplicate_phone_action=duplicate_phone_action,
+        )
+        rev_ids = {id(x) for x in reviews_candidates}
+
+        usernames: list[dict[str, str]] = []
+        phones: list[str] = []
+        phone_direction_map: dict[str, str] = {}
+        seen_u: set[str] = set()
+        seen_p: set[str] = set()
+
+        s_u = s_p = r_u = r_p = 0
+        for r in combined_rows:
+            direction = "reviews" if id(r) in rev_ids else "sites"
+            company = str(r.get("Наименование") or "").strip()
+            u = extract_row_username(r)
+
+            if u:
+                ul = u.lower()
+                if direction == "sites" and ul in site_owner_users:
+                    continue
+                if ul not in seen_u:
+                    seen_u.add(ul)
+                    usernames.append({
+                        "username": f"@{u}",
+                        "company": company,
+                        "phone": "",
+                        "lastseen": "",
+                        "source": "parser",
+                        "direction": direction,
+                    })
+                    if direction == "sites":
+                        s_u += 1
+                    else:
+                        r_u += 1
+                continue
+
+            phone_found = extract_row_phone(r)
+            if not phone_found:
+                continue
+            if direction == "sites" and phone_found in site_owner_phones:
+                continue
+            if phone_found not in seen_p:
+                seen_p.add(phone_found)
+                phones.append(phone_found)
+                phone_direction_map[phone_found] = direction
+                if direction == "sites":
+                    s_p += 1
+                else:
+                    r_p += 1
+
+        stats.update({
+            "after_dedup": len(combined_rows),
+            "usernames": len(usernames),
+            "phones": len(phones),
+            "sites_usernames": s_u,
+            "sites_phones": s_p,
+            "reviews_usernames": r_u,
+            "reviews_phones": r_p,
+        })
+        return usernames, phones, phone_direction_map, stats
+
+    # --- Обычные одиночные режимы (reviews / sites / bots) ---
+    mode_rows = []
+    for r in filtered:
+        if mode == "reviews":
+            rating = parse_float_safe(r.get("Рейтинг"))
+            if rating is None or rating > rating_max or not has_any_contact(r):
+                continue
+        elif mode == "sites":
+            if not matches_sites_rule(r):
+                continue
+        elif mode == "bots":
+            if is_bot_telegram(r):
+                continue
+        mode_rows.append(r)
+
+    stats["after_mode"] = len(mode_rows)
+    deduped_branches = _dedupe_branches_and_phones(mode_rows, duplicate_phone_action)
     stats["after_dedup"] = len(deduped_branches)
 
-    usernames: list[dict[str, str]] = []
-    phones: list[str] = []
-    seen_u: set[str] = set()
-    seen_p: set[str] = set()
+    usernames = []
+    phones = []
+    phone_direction_map = {}
+    seen_u = set()
+    seen_p = set()
 
     for r in deduped_branches:
         company = str(r.get("Наименование") or "").strip()
-        u = None
-        for tc in ("Telegram 1", "Telegram 2"):
-            u = extract_username(r.get(tc))
-            if u:
-                break
+        u = extract_row_username(r)
 
         if u:
             ul = u.lower()
@@ -597,29 +782,19 @@ def finalize_parser_rows(
                     "phone": "",
                     "lastseen": "",
                     "source": "parser",
+                    "direction": mode,
                 })
             continue
 
-        phone_found = None
-        for pc in ("Телефон 1", "Телефон 2", "Телефон 3"):
-            p = clean_phone_plus7(r.get(pc))
-            if p:
-                phone_found = p
-                break
-        if not phone_found:
-            for tc in ("Telegram 1", "Telegram 2"):
-                p = clean_phone_plus7(r.get(tc))
-                if p:
-                    phone_found = p
-                    break
-
+        phone_found = extract_row_phone(r)
         if phone_found and phone_found not in seen_p:
             seen_p.add(phone_found)
             phones.append(phone_found)
+            phone_direction_map[phone_found] = mode
 
     stats["usernames"] = len(usernames)
     stats["phones"] = len(phones)
-    return usernames, phones, stats
+    return usernames, phones, phone_direction_map, stats
 
 
 def is_recent_entry(row: pd.Series, max_days: float) -> bool:
@@ -634,34 +809,36 @@ def is_recent_entry(row: pd.Series, max_days: float) -> bool:
     if "online" in lastseen or "recently" in lastseen or "within a week" in lastseen:
         return True
 
-    try:
-        ad = float(row.get("activedays"))
-        if not pd.isna(ad):
-            return ad <= max_days
-    except (TypeError, ValueError):
-        pass
+    ad = parse_float_safe(row.get("activedays"))
+    if ad is not None:
+        return ad <= max_days
     return False
+
+
+def _clean_user_row_export(item: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "username": item.get("username", ""),
+        "company": item.get("company", ""),
+        "phone": item.get("phone", ""),
+        "lastseen": item.get("lastseen", ""),
+        "source": item.get("source", ""),
+    }
 
 
 def process_checknumber_df(
     df_check: pd.DataFrame,
-    pending_usernames: list[dict[str, str]],
+    pending_usernames: list[dict[str, Any]],
     max_days: float,
-) -> tuple[list[dict[str, str]], list[dict[str, Any]], dict[str, int]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
     recent_df = df_check[df_check.apply(lambda r: is_recent_entry(r, max_days), axis=1)].copy()
-    final_u = list(pending_usernames)
+    final_u = [_clean_user_row_export(x) for x in pending_usernames]
     seen_u = {x["username"].lstrip("@").lower() for x in final_u}
 
     final_p: list[dict[str, Any]] = []
     seen_p: set[str] = set()
 
     for _, row in recent_df.iterrows():
-        n_val = row.get("number")
-        if isinstance(n_val, float) and n_val.is_integer():
-            n_val = int(n_val)
-        raw_num = re.sub(r"\D", "", "" if (n_val is None or pd.isna(n_val)) else str(n_val))
-        phone = f"+{raw_num}" if raw_num else ""
-
+        phone = normalize_checknumber_phone(row.get("number"))
         u_val = row.get("username")
         u_raw = "" if (u_val is None or pd.isna(u_val)) else str(u_val).strip().lstrip("@")
         ls_val = row.get("lastseen")
@@ -673,24 +850,20 @@ def process_checknumber_df(
             ul = u_raw.lower()
             if ul not in seen_u:
                 seen_u.add(ul)
-                final_u.append(
-                    {
-                        "username": f"@{u_raw}",
-                        "company": "",
-                        "phone": phone,
-                        "lastseen": ls_str,
-                        "source": "checknumber",
-                    }
-                )
-        elif phone and phone not in seen_p:
-            seen_p.add(phone)
-            final_p.append(
-                {
+                final_u.append({
+                    "username": f"@{u_raw}",
+                    "company": "",
                     "phone": phone,
                     "lastseen": ls_str,
-                    "activedays": ad_out,
-                }
-            )
+                    "source": "checknumber",
+                })
+        elif phone and phone not in seen_p:
+            seen_p.add(phone)
+            final_p.append({
+                "phone": phone,
+                "lastseen": ls_str,
+                "activedays": ad_out,
+            })
 
     return final_u, final_p, {
         "recent_ok": len(recent_df),
@@ -699,14 +872,97 @@ def process_checknumber_df(
     }
 
 
+def process_checknumber_both_df(
+    df_check: pd.DataFrame,
+    pending_usernames: list[dict[str, Any]],
+    phone_direction_map: dict[str, str],
+    max_days: float,
+) -> dict[str, Any]:
+    recent_df = df_check[df_check.apply(lambda r: is_recent_entry(r, max_days), axis=1)].copy()
+
+    sites_u = [_clean_user_row_export(x) for x in pending_usernames if x.get("direction") == "sites"]
+    reviews_u = [_clean_user_row_export(x) for x in pending_usernames if x.get("direction") != "sites"]
+    seen_u_sites = {x["username"].lstrip("@").lower() for x in sites_u}
+    seen_u_reviews = {x["username"].lstrip("@").lower() for x in reviews_u}
+
+    sites_p: list[dict[str, Any]] = []
+    reviews_p: list[dict[str, Any]] = []
+    unmatched: list[dict[str, Any]] = []
+    seen_p_sites: set[str] = set()
+    seen_p_reviews: set[str] = set()
+
+    for _, row in recent_df.iterrows():
+        phone = normalize_checknumber_phone(row.get("number"))
+        u_val = row.get("username")
+        u_raw = "" if (u_val is None or pd.isna(u_val)) else str(u_val).strip().lstrip("@")
+        ls_val = row.get("lastseen")
+        ls_str = "" if (ls_val is None or pd.isna(ls_val)) else str(ls_val)
+        ad_val = row.get("activedays")
+        ad_out = "" if (ad_val is None or pd.isna(ad_val)) else ad_val
+
+        direction = phone_direction_map.get(phone)
+        if direction not in ("sites", "reviews"):
+            unmatched.append({
+                "username": f"@{u_raw}" if u_raw else "",
+                "phone": phone,
+                "lastseen": ls_str,
+                "activedays": ad_out,
+            })
+            continue
+
+        if u_raw:
+            ul = u_raw.lower()
+            entry = {
+                "username": f"@{u_raw}",
+                "company": "",
+                "phone": phone,
+                "lastseen": ls_str,
+                "source": "checknumber",
+            }
+            if direction == "sites":
+                if ul not in seen_u_sites and ul not in seen_u_reviews:
+                    seen_u_sites.add(ul)
+                    sites_u.append(entry)
+            else:
+                if ul not in seen_u_reviews and ul not in seen_u_sites:
+                    seen_u_reviews.add(ul)
+                    reviews_u.append(entry)
+        elif phone:
+            p_entry = {
+                "phone": phone,
+                "lastseen": ls_str,
+                "activedays": ad_out,
+            }
+            if direction == "sites":
+                if phone not in seen_p_sites and phone not in seen_p_reviews:
+                    seen_p_sites.add(phone)
+                    sites_p.append(p_entry)
+            else:
+                if phone not in seen_p_reviews and phone not in seen_p_sites:
+                    seen_p_reviews.add(phone)
+                    reviews_p.append(p_entry)
+
+    return {
+        "sites_u": sites_u,
+        "sites_p": sites_p,
+        "reviews_u": reviews_u,
+        "reviews_p": reviews_p,
+        "unmatched": unmatched,
+        "recent_ok": len(recent_df),
+    }
+
+
 # --- Клавиатуры и хендлеры Telegram ---
 
 def render_start_text(cfg: dict[str, Any]) -> str:
     mem_count = len(cfg.get("saved_drop_names", []))
     ai_status = "подключён" if gemini_client else "не задан GEMINI_API_KEY"
+    extra = ""
+    if cfg["mode"] == "both":
+        extra = "\nБез сайта / Яндекс → 🌐 Сайты; с сайтом (и низким рейтингом) → ⭐ Отзывы."
     return (
         f"Направление: {MODE_TITLES[cfg['mode']]} | Gemini: {ai_status}\n"
-        f"В памяти исключённых сетей: {mem_count} (очистить: /clear_memory).\n\n"
+        f"В памяти исключённых сетей: {mem_count} (очистить: /clear_memory).{extra}\n\n"
         f"Выбери направление и загрузи выгрузку из парсера (или просто кинь файл в чат)."
     )
 
@@ -717,11 +973,12 @@ def main_keyboard(cfg: dict[str, Any]) -> InlineKeyboardMarkup:
         "reviews": "⭐ Отзывы",
         "sites": "🌐 Сайты",
         "bots": "🤖 Боты",
+        "both": "🔀 Сайты + Отзывы",
     }
 
-    if mode == "reviews":
+    if mode in ("reviews", "both"):
         top_row = [
-            InlineKeyboardButton(text=f"Режим: {mode_buttons[mode]}", callback_data="cycle_mode"),
+            InlineKeyboardButton(text=mode_buttons[mode], callback_data="cycle_mode"),
             InlineKeyboardButton(text=f"📊 Рейтинг ≤ {cfg['rating_max']}", callback_data="cycle_rating"),
         ]
     else:
@@ -757,6 +1014,7 @@ async def send_stage1_result(
     remember: bool = True,
 ) -> None:
     cfg = get_user_session(user_id)
+    mode = cfg["mode"]
     saved_drop = {x for x in cfg.get("saved_drop_names", []) if x}
     saved_keep = {x for x in cfg.get("saved_keep_names", []) if x}
     remove_clean = {normalize_name(x) for x in remove_norm_names if normalize_name(x)}
@@ -768,9 +1026,9 @@ async def send_stage1_result(
 
     effective_remove = (saved_drop | remove_clean) - keep_clean
 
-    usernames, phones, stats = finalize_parser_rows(
+    usernames, phones, phone_dir_map, stats = finalize_parser_rows(
         rows=cfg.get("draft_rows", []),
-        mode=cfg["mode"],
+        mode=mode,
         rating_max=float(cfg["rating_max"]),
         remove_norm_names=effective_remove,
         duplicate_phone_action=dup_action,
@@ -778,7 +1036,9 @@ async def send_stage1_result(
     cfg = update_user_session(
         user_id,
         {
+            "pending_mode": mode,
             "pending_usernames": usernames,
+            "phone_direction_map": phone_dir_map,
             "draft_rows": [],
             "ai_findings": {},
             "saved_drop_names": sorted(list(saved_drop)),
@@ -791,16 +1051,31 @@ async def send_stage1_result(
         columns=["phone"],
         sheet_name="phones_plus7",
     )
-    await target_message.answer_document(
-        BufferedInputFile(phones_xlsx, filename="phones_for_checknumber.xlsx"),
-        caption=(
-            f"Этап 1 готов ({MODE_TITLES[cfg['mode']]}).\n"
+
+    if mode == "both":
+        caption = (
+            f"Этап 1 готов ({MODE_TITLES[mode]}).\n"
+            f"Строк: {stats['total']} → после сетей/памяти: {stats['after_chains']} → итого точек: {stats['after_dedup']}\n\n"
+            f"🌐 Ветка «Сайты» (без сайта / Яндекс):\n"
+            f"   отложено @username: {stats['sites_usernames']} | номеров +7: {stats['sites_phones']}\n"
+            f"⭐ Ветка «Отзывы» (с сайтом, рейтинг ≤ {cfg['rating_max']}):\n"
+            f"   отложено @username: {stats['reviews_usernames']} | номеров +7: {stats['reviews_phones']}\n\n"
+            f"Всего номеров +7 в одном файле: {stats['phones']}.\n"
+            f"Прогони его на checknumber.ai и скинь отчёт — я сам разложу всё на 4 готовых файла (по 2 на каждое направление)."
+        )
+    else:
+        caption = (
+            f"Этап 1 готов ({MODE_TITLES[mode]}).\n"
             f"Строк в файле: {stats['total']} → после сетей/памяти: {stats['after_chains']} → "
             f"после фильтра ветки и дублей: {stats['after_dedup']}\n"
             f"Отложено @username: {stats['usernames']}\n"
             f"Номеров +7 для CheckNumber: {stats['phones']}\n\n"
             f"Закинь этот файл на checknumber.ai и пришли результат (Этап 2)."
-        ),
+        )
+
+    await target_message.answer_document(
+        BufferedInputFile(phones_xlsx, filename="phones_for_checknumber.xlsx"),
+        caption=caption,
         reply_markup=main_keyboard(cfg),
     )
 
@@ -834,7 +1109,7 @@ async def run_parser_pipeline(message: Message, state: FSMContext, df: pd.DataFr
 
     update_user_session(
         message.from_user.id,
-        {"draft_rows": rows, "ai_findings": findings},
+        {"draft_rows": trim_rows_for_storage(rows), "ai_findings": findings},
     )
 
     if not obvious and not questionable and not dup_phones:
@@ -887,33 +1162,74 @@ async def run_checknumber_pipeline(message: Message, state: FSMContext, df_check
         return
 
     cfg = get_user_session(message.from_user.id)
+    pending_mode = cfg.get("pending_mode", cfg["mode"])
+    user_cols = ["username", "company", "phone", "lastseen", "source"]
+    phone_cols = ["phone", "lastseen", "activedays"]
+    max_days = float(cfg.get("max_days", 7.0))
+
+    if pending_mode == "both":
+        res = process_checknumber_both_df(
+            df_check=df_check,
+            pending_usernames=cfg.get("pending_usernames", []),
+            phone_direction_map=cfg.get("phone_direction_map", {}),
+            max_days=max_days,
+        )
+        update_user_session(
+            message.from_user.id,
+            {"pending_usernames": [], "phone_direction_map": {}, "pending_mode": cfg["mode"]},
+        )
+        await state.clear()
+
+        await message.answer_document(
+            BufferedInputFile(df_to_xlsx_bytes(res["sites_u"], user_cols, "sites_usernames"), "sites_usernames_ready.xlsx"),
+            caption=f"🌐 Сайты — @username: {len(res['sites_u'])}",
+        )
+        await message.answer_document(
+            BufferedInputFile(df_to_xlsx_bytes(res["sites_p"], phone_cols, "sites_phones"), "sites_phones_ready.xlsx"),
+            caption=f"🌐 Сайты — номера +7 (≤ {int(max_days)} дн. / online / recently): {len(res['sites_p'])}",
+        )
+        await message.answer_document(
+            BufferedInputFile(df_to_xlsx_bytes(res["reviews_u"], user_cols, "reviews_usernames"), "reviews_usernames_ready.xlsx"),
+            caption=f"⭐ Отзывы — @username: {len(res['reviews_u'])}",
+        )
+        await message.answer_document(
+            BufferedInputFile(df_to_xlsx_bytes(res["reviews_p"], phone_cols, "reviews_phones"), "reviews_phones_ready.xlsx"),
+            caption=(
+                f"⭐ Отзывы — номера +7 (≤ {int(max_days)} дн. / online / recently): {len(res['reviews_p'])}\n"
+                f"Всего свежих строк в отчёте CheckNumber: {res['recent_ok']}"
+            ),
+            reply_markup=None if res["unmatched"] else main_keyboard(cfg),
+        )
+        if res["unmatched"]:
+            await message.answer_document(
+                BufferedInputFile(
+                    df_to_xlsx_bytes(res["unmatched"], ["username", "phone", "lastseen", "activedays"], "unmatched"),
+                    "unmatched_ready.xlsx",
+                ),
+                caption=f"⚠️ Свежие контакты вне прошлого списка (не сопоставились с ветками): {len(res['unmatched'])}",
+                reply_markup=main_keyboard(cfg),
+            )
+        return
+
     final_u, final_p, stats = process_checknumber_df(
-        df_check,
+        df_check=df_check,
         pending_usernames=cfg.get("pending_usernames", []),
-        max_days=float(cfg.get("max_days", 7.0)),
+        max_days=max_days,
     )
-    update_user_session(message.from_user.id, {"pending_usernames": []})
+    update_user_session(
+        message.from_user.id,
+        {"pending_usernames": [], "phone_direction_map": {}, "pending_mode": cfg["mode"]},
+    )
     await state.clear()
 
-    u_xlsx = df_to_xlsx_bytes(
-        final_u,
-        columns=["username", "company", "phone", "lastseen", "source"],
-        sheet_name="usernames",
-    )
-    p_xlsx = df_to_xlsx_bytes(
-        final_p,
-        columns=["phone", "lastseen", "activedays"],
-        sheet_name="phones_recent",
-    )
-
     await message.answer_document(
-        BufferedInputFile(u_xlsx, filename="usernames_ready.xlsx"),
+        BufferedInputFile(df_to_xlsx_bytes(final_u, user_cols, "usernames"), "usernames_ready.xlsx"),
         caption=f"Готово! Все актуальные @username (включая отложенные): {stats['final_u']}",
     )
     await message.answer_document(
-        BufferedInputFile(p_xlsx, filename="phones_ready.xlsx"),
+        BufferedInputFile(df_to_xlsx_bytes(final_p, phone_cols, "phones_recent"), "phones_ready.xlsx"),
         caption=(
-            f"Готово! Номера +7 без юзернейма (активны и заходили ≤ {int(cfg.get('max_days', 7))} дн. / online / recently): "
+            f"Готово! Номера +7 без юзернейма (активны и заходили ≤ {int(max_days)} дн. / online / recently): "
             f"{stats['final_p']} (всего свежих в отчёте: {stats['recent_ok']})."
         ),
         reply_markup=main_keyboard(cfg),
@@ -935,9 +1251,10 @@ async def cmd_clear_memory(message: Message) -> None:
 
 @router.callback_query(F.data == "cycle_mode")
 async def on_cycle_mode(call: CallbackQuery) -> None:
-    order = ["reviews", "sites", "bots"]
+    order = ["reviews", "sites", "both", "bots"]
     cfg = get_user_session(call.from_user.id)
-    nxt = order[(order.index(cfg["mode"]) + 1) % len(order)]
+    cur = cfg["mode"] if cfg["mode"] in order else "reviews"
+    nxt = order[(order.index(cur) + 1) % len(order)]
     cfg = update_user_session(call.from_user.id, {"mode": nxt})
     try:
         if call.message and call.message.text and call.message.text.startswith("Направление:"):
