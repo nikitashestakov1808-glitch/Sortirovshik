@@ -1,10 +1,12 @@
 import asyncio
+import gzip
 import html
 import io
 import json
 import logging
 import os
 import re
+import time
 from collections import defaultdict
 from typing import Any, Awaitable, Callable
 
@@ -36,6 +38,8 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_ID_RAW = os.getenv("ADMIN_ID", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+GEMINI_TIMEOUT_SEC = float(os.getenv("GEMINI_TIMEOUT_SEC", "45").strip() or "45")
+GEMINI_MAX_ITEMS = int(os.getenv("GEMINI_MAX_ITEMS", "120").strip() or "120")
 STATE_FILE = "sessions_state.json"
 
 gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
@@ -103,7 +107,41 @@ class OwnerOnlyMiddleware(BaseMiddleware):
 router = Router()
 
 
-# --- Хранилище сессий и памяти решений ---
+# --- Хранилище сессий и сжатых черновиков ---
+
+def _draft_path(user_id: int) -> str:
+    return f"draft_{user_id}.json.gz"
+
+
+def save_draft_rows(user_id: int, rows: list[dict[str, Any]]) -> None:
+    path = _draft_path(user_id)
+    tmp_path = f"{path}.tmp"
+    payload = json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    with gzip.open(tmp_path, "wb", compresslevel=6) as f:
+        f.write(payload)
+    os.replace(tmp_path, path)
+
+
+def load_draft_rows(user_id: int) -> list[dict[str, Any]]:
+    path = _draft_path(user_id)
+    if not os.path.exists(path):
+        return []
+    try:
+        with gzip.open(path, "rb") as f:
+            return json.loads(f.read().decode("utf-8"))
+    except Exception:
+        logger.exception("Не удалось прочитать %s", path)
+        return []
+
+
+def clear_draft_rows(user_id: int) -> None:
+    path = _draft_path(user_id)
+    if os.path.exists(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
 
 def load_all_sessions() -> dict[str, Any]:
     if not os.path.exists(STATE_FILE):
@@ -133,11 +171,13 @@ def get_user_session(user_id: int) -> dict[str, Any]:
             "max_days": 7.0,
             "pending_usernames": [],
             "phone_direction_map": {},
-            "draft_rows": [],
             "ai_findings": {},
             "saved_drop_names": [],
             "saved_keep_names": [],
         }
+        save_all_sessions(data)
+    elif "draft_rows" in data[uid]:
+        data[uid].pop("draft_rows", None)
         save_all_sessions(data)
     return data[uid]
 
@@ -147,6 +187,7 @@ def update_user_session(user_id: int, patch: dict[str, Any]) -> dict[str, Any]:
     uid = str(user_id)
     current = get_user_session(user_id)
     current.update(patch)
+    current.pop("draft_rows", None)
     data[uid] = current
     save_all_sessions(data)
     return current
@@ -430,12 +471,11 @@ MODE_INSTRUCTIONS = {
 }
 
 
-async def analyze_with_gemini(
+def build_compact_grouping(
     rows: list[dict[str, Any]],
-    mode: str,
     saved_drop_names: list[str],
     saved_keep_names: list[str],
-) -> dict[str, Any]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     grouped: dict[str, dict[str, Any]] = {}
     phone_to_names: dict[str, set[str]] = defaultdict(set)
     drop_set = set(saved_drop_names)
@@ -459,11 +499,7 @@ async def analyze_with_gemini(
                 "norm_name": n_name,
                 "display_name": raw_name,
                 "branches": 0,
-                "desc": str(r.get("Описание") or "")[:90],
-                "rubric": str(r.get("Рубрики") or "")[:90],
-                "site": str(r.get("Веб-сайт 1") or "")[:80],
                 "has_site": site_present,
-                "tg": str(r.get("Telegram 1") or "")[:60],
                 "min_rating": rating_val,
                 "max_reviews": rev_val,
                 "already_approved": n_name in keep_set,
@@ -487,6 +523,33 @@ async def analyze_with_gemini(
         for p, names in phone_to_names.items()
         if len(names) > 1
     ]
+    items_for_ai = sorted(
+        grouped.values(),
+        key=lambda x: (x["branches"], x["max_reviews"] or 0),
+        reverse=True,
+    )[:GEMINI_MAX_ITEMS]
+    return items_for_ai, duplicate_phones
+
+
+async def analyze_with_gemini(
+    rows: list[dict[str, Any]],
+    mode: str,
+    saved_drop_names: list[str],
+    saved_keep_names: list[str],
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    items_for_ai, duplicate_phones = await asyncio.to_thread(
+        build_compact_grouping,
+        rows,
+        saved_drop_names,
+        saved_keep_names,
+    )
+    logger.info(
+        "Сводка готова за %.2fс: %d позиций для AI, %d дублей телефонов",
+        time.perf_counter() - t0,
+        len(items_for_ai),
+        len(duplicate_phones),
+    )
 
     if not gemini_client:
         return {
@@ -496,45 +559,52 @@ async def analyze_with_gemini(
             "analyst_comment": "GEMINI_API_KEY не задан — сработал только поиск дублей номеров.",
         }
 
-    items_for_ai = sorted(
-        grouped.values(),
-        key=lambda x: (x["branches"], x["max_reviews"] or 0),
-        reverse=True,
-    )[:350]
+    compact_lines = [
+        (
+            f"{x['norm_name']} | {x['display_name']} | фил:{x['branches']} | "
+            f"сайт:{'да' if x['has_site'] else 'нет'} | отз:{x['max_reviews'] or 0}"
+            f"{' | одобрено' if x['already_approved'] else ''}"
+        )
+        for x in items_for_ai
+    ]
     mode_rules = MODE_INSTRUCTIONS.get(mode, MODE_INSTRUCTIONS["reviews"])
 
     prompt = f"""
-Ты — умный аналитик B2B-базы лидов для холодной рассылки в Telegram.
-Пользователь загрузил выгрузку из 2ГИС/Яндекс.Карт и выбрал направление: «{MODE_TITLES.get(mode, mode)}».
-
+Ты — аналитик B2B-базы лидов из 2ГИС/Яндекс.Карт. Направление: «{MODE_TITLES.get(mode, mode)}».
 {mode_rules}
+ВАЖНО: общие названия вроде «Автомойка», «Автосервис», «Студия детейлинга», «Детейлинг-центр», «Детейлинг-студия», «СТО», «Гараж», «Шиномонтажная мастерская» — это НЕ единая сеть, а разные мелкие бизнесы с одинаковым заголовком. НЕ добавляй их в obvious_drop и questionable!
 
-Сводка уникальных организаций из выгрузки:
-{json.dumps(items_for_ai, ensure_ascii=False)}
+Топ-{len(compact_lines)} повторяющихся организаций (формат: norm_name | название | филиалов | есть_сайт | макс_отзывов):
+{chr(10).join(compact_lines)}
 
-Проанализируй нишу и каждую организацию с точки зрения продажи услуги «{MODE_TITLES.get(mode, mode)}»:
-1. В `obvious_drop` добавь организации, которым точно нет смысла писать по этой услуге (крупные сети, агрегаторы, госучреждения и т.п.). Не включай сюда те, у которых `already_approved == true`.
-2. В `questionable` добавь спорные случаи, где стоит спросить решение у пользователя (локальные мини-сети на 2–5 точек, франшизы, нецелевые рубрики, странные карточки).
-3. В `analyst_comment` напиши 1–2 коротких предложения: какую нишу ты увидел в файле и на что обратил внимание под направление «{MODE_TITLES.get(mode, mode)}».
-
-Используй точное значение `norm_name` из входных данных.
-Верни строго JSON:
+Верни строго короткий JSON (до 20 самых важных пунктов в каждом списке, используй точный norm_name до первой |):
 {{
-  "analyst_comment": "краткий вывод аналитика",
-  "obvious_drop": [{{"norm_name": "...", "display_name": "...", "reason": "почему не подходит"}}],
-  "questionable": [{{"norm_name": "...", "display_name": "...", "reason": "в чём спорный момент"}}]
+  "analyst_comment": "1-2 коротких предложения по нише",
+  "obvious_drop": [{{"norm_name": "...", "display_name": "...", "reason": "кратко"}}],
+  "questionable": [{{"norm_name": "...", "display_name": "...", "reason": "кратко"}}]
 }}
 """
-
+    logger.info(
+        "Отправляю запрос в Gemini (%s), длина промпта: %d символов, таймаут: %.0fс",
+        GEMINI_MODEL,
+        len(prompt),
+        GEMINI_TIMEOUT_SEC,
+    )
+    t_ai = time.perf_counter()
     try:
-        resp = await gemini_client.aio.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.1,
+        resp = await asyncio.wait_for(
+            gemini_client.aio.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.1,
+                    max_output_tokens=2048,
+                ),
             ),
+            timeout=GEMINI_TIMEOUT_SEC,
         )
+        logger.info("Gemini ответил за %.2fс", time.perf_counter() - t_ai)
         parsed = parse_json_safe(resp.text or "{}")
         obvious = [
             x for x in parsed.get("obvious_drop", [])
@@ -548,6 +618,17 @@ async def analyze_with_gemini(
             "analyst_comment": str(parsed.get("analyst_comment") or ""),
             "obvious_drop": obvious,
             "questionable": questionable,
+            "duplicate_phones": duplicate_phones,
+        }
+    except asyncio.TimeoutError:
+        logger.error("Таймаут Gemini (%.0fс) для модели %s", GEMINI_TIMEOUT_SEC, GEMINI_MODEL)
+        return {
+            "analyst_comment": (
+                f"Gemini ({GEMINI_MODEL}) не ответил за {int(GEMINI_TIMEOUT_SEC)} сек — "
+                f"продолжаем по базовым правилам."
+            ),
+            "obvious_drop": [],
+            "questionable": [],
             "duplicate_phones": duplicate_phones,
         }
     except Exception as e:
@@ -598,13 +679,17 @@ async def interpret_user_reply_with_gemini(
 """
 
     try:
-        resp = await gemini_client.aio.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.0,
+        resp = await asyncio.wait_for(
+            gemini_client.aio.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.0,
+                    max_output_tokens=1024,
+                ),
             ),
+            timeout=GEMINI_TIMEOUT_SEC,
         )
         return parse_json_safe(resp.text or "{}")
     except Exception:
@@ -1053,31 +1138,39 @@ async def send_stage1_result(
         saved_keep = (saved_keep | keep_clean) - remove_clean
 
     effective_remove = (saved_drop | remove_clean) - keep_clean
+    draft_rows = await asyncio.to_thread(load_draft_rows, user_id)
+    if not draft_rows:
+        await target_message.answer("Черновик файла не найден — пришли выгрузку из парсера заново.")
+        return
 
-    usernames, phones, phone_dir_map, stats = finalize_parser_rows(
-        rows=cfg.get("draft_rows", []),
-        mode=mode,
-        rating_max=float(cfg["rating_max"]),
-        remove_norm_names=effective_remove,
-        duplicate_phone_action=dup_action,
+    usernames, phones, phone_dir_map, stats = await asyncio.to_thread(
+        finalize_parser_rows,
+        draft_rows,
+        mode,
+        float(cfg["rating_max"]),
+        effective_remove,
+        dup_action,
     )
+    del draft_rows
+    await asyncio.to_thread(clear_draft_rows, user_id)
+
     cfg = update_user_session(
         user_id,
         {
             "pending_mode": mode,
             "pending_usernames": usernames,
             "phone_direction_map": phone_dir_map,
-            "draft_rows": [],
             "ai_findings": {},
             "saved_drop_names": sorted(list(saved_drop)),
             "saved_keep_names": sorted(list(saved_keep)),
         },
     )
 
-    phones_xlsx = df_to_xlsx_bytes(
+    phones_xlsx = await asyncio.to_thread(
+        df_to_xlsx_bytes,
         [{"phone": p} for p in phones],
-        columns=["phone"],
-        sheet_name="phones_plus7",
+        ["phone"],
+        "phones_plus7",
     )
 
     if mode == "both":
@@ -1122,67 +1215,89 @@ async def run_parser_pipeline(message: Message, state: FSMContext, df: pd.DataFr
         f"Анализирую компании через Gemini ({GEMINI_MODEL}) под направление «{MODE_TITLES[mode]}»..."
     )
 
-    rows = df.to_dict(orient="records")
-    findings = await analyze_with_gemini(
-        rows=rows,
-        mode=mode,
-        saved_drop_names=cfg.get("saved_drop_names", []),
-        saved_keep_names=cfg.get("saved_keep_names", []),
-    )
+    try:
+        rows = await asyncio.to_thread(df.to_dict, "records")
+        trimmed = await asyncio.to_thread(trim_rows_for_storage, rows)
+        await asyncio.to_thread(save_draft_rows, message.from_user.id, trimmed)
+        del trimmed
+        logger.info("Сохранил сжатый черновик: %d строк", len(rows))
 
-    obvious = findings.get("obvious_drop", [])
-    questionable = findings.get("questionable", [])
-    dup_phones = findings.get("duplicate_phones", [])
-    comment = findings.get("analyst_comment", "")
+        findings = await analyze_with_gemini(
+            rows=rows,
+            mode=mode,
+            saved_drop_names=cfg.get("saved_drop_names", []),
+            saved_keep_names=cfg.get("saved_keep_names", []),
+        )
+        del rows
 
-    update_user_session(
-        message.from_user.id,
-        {"draft_rows": trim_rows_for_storage(rows), "ai_findings": findings},
-    )
+        obvious = findings.get("obvious_drop", [])
+        questionable = findings.get("questionable", [])
+        dup_phones = findings.get("duplicate_phones", [])
+        comment = findings.get("analyst_comment", "")
 
-    if not obvious and not questionable and not dup_phones:
-        await wait_msg.delete()
-        await state.clear()
-        await send_stage1_result(message, message.from_user.id, set(), set(), "keep_first")
-        return
+        update_user_session(message.from_user.id, {"ai_findings": findings})
 
-    blocks: list[tuple[str, list[str]]] = [
-        (
-            f"Нецелевые / крупные сети ({len(obvious)})",
-            [
-                f"{html.escape(str(x.get('display_name', '')))} ({html.escape(str(x.get('reason', '')))})"
-                for x in obvious[:25]
-            ],
-        ),
-        (
-            f"Спорные моменты ({len(questionable)})",
-            [
-                f"{html.escape(str(x.get('display_name', '')))} ({html.escape(str(x.get('reason', '')))})"
-                for x in questionable[:25]
-            ],
-        ),
-        (
-            f"Один номер у разных названий ({len(dup_phones)})",
-            [
-                f"{html.escape(d['phone'])} → {html.escape(', '.join(d['companies'][:3]))}"
-                for d in dup_phones[:15]
-            ],
-        ),
-    ]
-    text_out = build_safe_html_report(
-        header=f"<b>Анализ под направление «{html.escape(MODE_TITLES[mode])}»:</b>",
-        comment=comment,
-        blocks=blocks,
-        footer="Нажми кнопку ниже или напиши текстом, что убрать, а что оставить:",
-    )
+        if not obvious and not questionable and not dup_phones:
+            await wait_msg.delete()
+            await state.clear()
+            await send_stage1_result(message, message.from_user.id, set(), set(), "keep_first")
+            return
 
-    await wait_msg.edit_text(
-        text_out,
-        reply_markup=clarification_keyboard(),
-        parse_mode="HTML",
-        link_preview_options=LinkPreviewOptions(is_disabled=True),
-    )
-    await state.set_state(FlowState.waiting_clarification)
+        blocks: list[tuple[str, list[str]]] = [
+            (
+                f"Нецелевые / крупные сети ({len(obvious)})",
+                [
+                    f"{html.escape(str(x.get('display_name', '')))} ({html.escape(str(x.get('reason', '')))})"
+                    for x in obvious[:25]
+                ],
+            ),
+            (
+                f"Спорные моменты ({len(questionable)})",
+                [
+                    f"{html.escape(str(x.get('display_name', '')))} ({html.escape(str(x.get('reason', '')))})"
+                    for x in questionable[:25]
+                ],
+            ),
+            (
+                f"Один номер у разных названий ({len(dup_phones)})",
+                [
+                    f"{html.escape(d['phone'])} → {html.escape(', '.join(d['companies'][:3]))}"
+                    for d in dup_phones[:15]
+                ],
+            ),
+        ]
+        text_out = build_safe_html_report(
+            header=f"<b>Анализ под направление «{html.escape(MODE_TITLES[mode])}»:</b>",
+            comment=comment,
+            blocks=blocks,
+            footer="Нажми кнопку ниже или напиши текстом, что убрать, а что оставить:",
+        )
+
+        try:
+            await wait_msg.edit_text(
+                text_out,
+                reply_markup=clarification_keyboard(),
+                parse_mode="HTML",
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+        except TelegramBadRequest:
+            logger.exception("HTML edit_text не прошёл, отправляю обычным текстом")
+            plain = re.sub(r"<[^>]+>", "", html.unescape(text_out))
+            await wait_msg.edit_text(
+                plain[:4000],
+                reply_markup=clarification_keyboard(),
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+        await state.set_state(FlowState.waiting_clarification)
+    except Exception as e:
+        logger.exception("Сбой в run_parser_pipeline")
+        try:
+            await wait_msg.edit_text(
+                f"Ошибка при обработке файла: {str(e)[:500]}",
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+        except Exception:
+            await message.answer(f"Ошибка при обработке файла: {str(e)[:500]}")
 
 
 async def run_checknumber_pipeline(message: Message, state: FSMContext, df_check: pd.DataFrame) -> None:
@@ -1200,12 +1315,57 @@ async def run_checknumber_pipeline(message: Message, state: FSMContext, df_check
     phone_cols = ["phone", "lastseen", "activedays"]
     max_days = float(cfg.get("max_days", 7.0))
 
-    if pending_mode == "both":
-        res = process_checknumber_both_df(
-            df_check=df_check,
-            pending_usernames=cfg.get("pending_usernames", []),
-            phone_direction_map=cfg.get("phone_direction_map", {}),
-            max_days=max_days,
+    try:
+        if pending_mode == "both":
+            res = await asyncio.to_thread(
+                process_checknumber_both_df,
+                df_check,
+                cfg.get("pending_usernames", []),
+                cfg.get("phone_direction_map", {}),
+                max_days,
+            )
+            update_user_session(
+                message.from_user.id,
+                {"pending_usernames": [], "phone_direction_map": {}, "pending_mode": cfg["mode"]},
+            )
+            await state.clear()
+
+            await message.answer_document(
+                BufferedInputFile(df_to_xlsx_bytes(res["sites_u"], user_cols, "sites_usernames"), "sites_usernames_ready.xlsx"),
+                caption=f"🌐 Сайты — @username: {len(res['sites_u'])}",
+            )
+            await message.answer_document(
+                BufferedInputFile(df_to_xlsx_bytes(res["sites_p"], phone_cols, "sites_phones"), "sites_phones_ready.xlsx"),
+                caption=f"🌐 Сайты — номера +7 (≤ {int(max_days)} дн. / online / recently): {len(res['sites_p'])}",
+            )
+            await message.answer_document(
+                BufferedInputFile(df_to_xlsx_bytes(res["reviews_u"], user_cols, "reviews_usernames"), "reviews_usernames_ready.xlsx"),
+                caption=f"⭐ Отзывы — @username: {len(res['reviews_u'])}",
+            )
+            await message.answer_document(
+                BufferedInputFile(df_to_xlsx_bytes(res["reviews_p"], phone_cols, "reviews_phones"), "reviews_phones_ready.xlsx"),
+                caption=(
+                    f"⭐ Отзывы — номера +7 (≤ {int(max_days)} дн. / online / recently): {len(res['reviews_p'])}\n"
+                    f"Всего свежих строк в отчёте CheckNumber: {res['recent_ok']}"
+                ),
+                reply_markup=None if res["unmatched"] else main_keyboard(cfg),
+            )
+            if res["unmatched"]:
+                await message.answer_document(
+                    BufferedInputFile(
+                        df_to_xlsx_bytes(res["unmatched"], ["username", "phone", "lastseen", "activedays"], "unmatched"),
+                        "unmatched_ready.xlsx",
+                    ),
+                    caption=f"⚠️ Свежие контакты вне прошлого списка (не сопоставились с ветками): {len(res['unmatched'])}",
+                    reply_markup=main_keyboard(cfg),
+                )
+            return
+
+        final_u, final_p, stats = await asyncio.to_thread(
+            process_checknumber_df,
+            df_check,
+            cfg.get("pending_usernames", []),
+            max_days,
         )
         update_user_session(
             message.from_user.id,
@@ -1214,59 +1374,20 @@ async def run_checknumber_pipeline(message: Message, state: FSMContext, df_check
         await state.clear()
 
         await message.answer_document(
-            BufferedInputFile(df_to_xlsx_bytes(res["sites_u"], user_cols, "sites_usernames"), "sites_usernames_ready.xlsx"),
-            caption=f"🌐 Сайты — @username: {len(res['sites_u'])}",
+            BufferedInputFile(df_to_xlsx_bytes(final_u, user_cols, "usernames"), "usernames_ready.xlsx"),
+            caption=f"Готово! Все актуальные @username (включая отложенные): {stats['final_u']}",
         )
         await message.answer_document(
-            BufferedInputFile(df_to_xlsx_bytes(res["sites_p"], phone_cols, "sites_phones"), "sites_phones_ready.xlsx"),
-            caption=f"🌐 Сайты — номера +7 (≤ {int(max_days)} дн. / online / recently): {len(res['sites_p'])}",
-        )
-        await message.answer_document(
-            BufferedInputFile(df_to_xlsx_bytes(res["reviews_u"], user_cols, "reviews_usernames"), "reviews_usernames_ready.xlsx"),
-            caption=f"⭐ Отзывы — @username: {len(res['reviews_u'])}",
-        )
-        await message.answer_document(
-            BufferedInputFile(df_to_xlsx_bytes(res["reviews_p"], phone_cols, "reviews_phones"), "reviews_phones_ready.xlsx"),
+            BufferedInputFile(df_to_xlsx_bytes(final_p, phone_cols, "phones_recent"), "phones_ready.xlsx"),
             caption=(
-                f"⭐ Отзывы — номера +7 (≤ {int(max_days)} дн. / online / recently): {len(res['reviews_p'])}\n"
-                f"Всего свежих строк в отчёте CheckNumber: {res['recent_ok']}"
+                f"Готово! Номера +7 без юзернейма (активны и заходили ≤ {int(max_days)} дн. / online / recently): "
+                f"{stats['final_p']} (всего свежих в отчёте: {stats['recent_ok']})."
             ),
-            reply_markup=None if res["unmatched"] else main_keyboard(cfg),
+            reply_markup=main_keyboard(cfg),
         )
-        if res["unmatched"]:
-            await message.answer_document(
-                BufferedInputFile(
-                    df_to_xlsx_bytes(res["unmatched"], ["username", "phone", "lastseen", "activedays"], "unmatched"),
-                    "unmatched_ready.xlsx",
-                ),
-                caption=f"⚠️ Свежие контакты вне прошлого списка (не сопоставились с ветками): {len(res['unmatched'])}",
-                reply_markup=main_keyboard(cfg),
-            )
-        return
-
-    final_u, final_p, stats = process_checknumber_df(
-        df_check=df_check,
-        pending_usernames=cfg.get("pending_usernames", []),
-        max_days=max_days,
-    )
-    update_user_session(
-        message.from_user.id,
-        {"pending_usernames": [], "phone_direction_map": {}, "pending_mode": cfg["mode"]},
-    )
-    await state.clear()
-
-    await message.answer_document(
-        BufferedInputFile(df_to_xlsx_bytes(final_u, user_cols, "usernames"), "usernames_ready.xlsx"),
-        caption=f"Готово! Все актуальные @username (включая отложенные): {stats['final_u']}",
-    )
-    await message.answer_document(
-        BufferedInputFile(df_to_xlsx_bytes(final_p, phone_cols, "phones_recent"), "phones_ready.xlsx"),
-        caption=(
-            f"Готово! Номера +7 без юзернейма (активны и заходили ≤ {int(max_days)} дн. / online / recently): "
-            f"{stats['final_p']} (всего свежих в отчёте: {stats['recent_ok']})."
-        ),
-        reply_markup=main_keyboard(cfg),
-    )
+    except Exception as e:
+        logger.exception("Сбой в run_checknumber_pipeline")
+        await message.answer(f"Ошибка при разборе отчёта CheckNumber: {str(e)[:500]}")
 
 
 @router.message(CommandStart())
@@ -1274,6 +1395,13 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
     await state.clear()
     cfg = get_user_session(message.from_user.id)
     await message.answer(render_start_text(cfg), reply_markup=main_keyboard(cfg))
+
+
+@router.message(Command("cancel"))
+async def cmd_cancel(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    cfg = get_user_session(message.from_user.id)
+    await message.answer("Текущее ожидание сброшено.", reply_markup=main_keyboard(cfg))
 
 
 @router.message(Command("clear_memory"))
@@ -1332,9 +1460,23 @@ async def on_upload_check(call: CallbackQuery, state: FSMContext) -> None:
 
 async def download_and_read(message: Message) -> pd.DataFrame | None:
     try:
+        t0 = time.perf_counter()
         buf = io.BytesIO()
         await message.bot.download(message.document, destination=buf)
-        return read_uploaded_table(buf.getvalue(), message.document.file_name or "table.csv")
+        raw = buf.getvalue()
+        df = await asyncio.to_thread(
+            read_uploaded_table,
+            raw,
+            message.document.file_name or "table.csv",
+        )
+        logger.info(
+            "Файл '%s' (%.2f МБ) загружен и прочитан за %.2fс (%d строк)",
+            message.document.file_name,
+            len(raw) / 1024 / 1024,
+            time.perf_counter() - t0,
+            len(df),
+        )
+        return df
     except Exception as e:
         logger.exception("Ошибка чтения файла")
         await message.answer(f"Не смог прочитать файл: {e}")
@@ -1445,7 +1587,13 @@ async def main() -> None:
     dp.message.outer_middleware(auth)
     dp.callback_query.outer_middleware(auth)
     dp.include_router(router)
-    logger.info("Бот запущен (ADMIN_ID=%s, модель Gemini: %s)", admin_id, GEMINI_MODEL)
+    logger.info(
+        "Бот запущен (ADMIN_ID=%s, модель Gemini: %s, таймаут: %.0fс, макс. позиций: %d)",
+        admin_id,
+        GEMINI_MODEL,
+        GEMINI_TIMEOUT_SEC,
+        GEMINI_MAX_ITEMS,
+    )
     await dp.start_polling(bot)
 
 
